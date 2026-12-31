@@ -1,0 +1,65 @@
+name: Simulator verification
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main' && github.sha == inputs.revision && github.run_attempt == 1
+    runs-on: xcode-27
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_ANALYTICS: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Prepare simulator
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          XC=$(ls -d /Applications/Xcode_*.app | grep -viE 'beta|release_candidate' | sort -V | tail -1)
+          export DEVELOPER_DIR="$XC/Contents/Developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphonesimulator --show-sdk-version | python3 -c 'import sys; v=sys.stdin.read().strip(); print("SDK",v); sys.exit(tuple(map(int,v.split(".")[:2])) < (27,1))'
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen --version
+          xcodegen generate
+          device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(next(v["udid"] for k in sorted(d,reverse=True) if ".iOS-" in k for v in d[k] if v["name"].startswith("iPhone") and v["isAvailable"]))')
+          echo "DEVICE=$device" >> "$GITHUB_ENV"
+      - name: Isolated policy tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild test -project Probe.xcodeproj -scheme Logic -configuration Debug -destination "id=$DEVICE" -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/Logic.xcresult" CODE_SIGNING_ALLOWED=NO > "$RUNNER_TEMP/logic.log" 2>&1 || { grep -E 'error:|Test Case .*failed' "$RUNNER_TEMP/logic.log" | head -25; exit 1; }
+          xcrun xcresulttool get test-results summary --path "$RUNNER_TEMP/Logic.xcresult" | python3 -c 'import json,sys; r=json.load(sys.stdin); n=[r.get(k) for k in ("totalTestCount","passedTests","failedTests","skippedTests")]; print(n); sys.exit(n != [13,13,0,0])'
+          xcrun xcresulttool get test-results tests --path "$RUNNER_TEMP/Logic.xcresult" > "$RUNNER_TEMP/tests.json"
+          python3 - "$RUNNER_TEMP/tests.json" <<'PY'
+          import json, pathlib, re, sys
+          expected = {name for f in pathlib.Path('CrispSquishTests').glob('*.swift') for name in re.findall(r'func (test\w+)\(',f.read_text())}
+          def cases(nodes):
+              for n in nodes:
+                  if n.get('nodeType') == 'Test Case' and n.get('result') == 'Passed':
+                      yield n['name'].split('(')[0].split('.')[-1]
+                  yield from cases(n.get('children', []))
+          actual = list(cases(json.loads(pathlib.Path(sys.argv[1]).read_text())['testNodes']))
+          print('Verified policy tests:',len(set(actual)))
+          sys.exit(not (len(expected) == len(actual) == 13 and set(actual) == expected))
+          PY
+      - name: Unsigned application and Metal
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! xcrun metal --version >/dev/null 2>&1; then xcodebuild -downloadComponent MetalToolchain; fi
+          xcodebuild build -project Probe.xcodeproj -scheme Probe -configuration Debug -destination "id=$DEVICE" -derivedDataPath "$RUNNER_TEMP/Unsigned" CODE_SIGNING_ALLOWED=NO > "$RUNNER_TEMP/compile.log" 2>&1 || { grep -E 'error:|failed|FAILED' "$RUNNER_TEMP/compile.log" | head -25; exit 1; }
+          grep -F 'BUILD SUCCEEDED' "$RUNNER_TEMP/compile.log"
+          test -s "$RUNNER_TEMP/Unsigned/Build/Products/Debug-iphonesimulator/Probe.app/default.metallib"
